@@ -2,6 +2,7 @@ package disthash
 
 import (
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/asynkron/protoactor-go/actor"
@@ -18,6 +19,7 @@ type Manager struct {
 	topologySub    *eventstream.Subscription
 	placementActor *actor.PID
 	rdv            *clustering.Rendezvous
+	rdvMu          sync.RWMutex
 }
 
 func newPartitionManager(c *clustering.Cluster) *Manager {
@@ -66,13 +68,15 @@ func (pm *Manager) onClusterTopology(tplg *clustering.ClusterTopology) {
 		pm.cluster.Logger().Info("Got member", slog.Any("member", m))
 	}
 
+	pm.rdvMu.Lock()
 	pm.rdv = clustering.NewRendezvous()
 	pm.rdv.UpdateMembers(tplg.Members)
+	pm.rdvMu.Unlock()
 	pm.cluster.ActorSystem.Root.Send(pm.placementActor, tplg)
 }
 
 func (pm *Manager) Get(identity *clustering.ClusterIdentity) *actor.PID {
-	ownerAddress := pm.rdv.GetByClusterIdentity(identity)
+	ownerAddress := pm.getOwnerAddress(identity)
 
 	if ownerAddress == "" {
 		return nil
@@ -93,4 +97,16 @@ func (pm *Manager) Get(identity *clustering.ClusterIdentity) *actor.PID {
 		return nil
 	}
 	return typed.Pid
+}
+
+// getOwnerAddress resolves the owning member address for the given cluster
+// identity using the current topology. The rdv pointer is read under a read
+// lock so that concurrent topology updates (which swap the pointer under a
+// write lock) cannot race with lookups.
+func (pm *Manager) getOwnerAddress(identity *clustering.ClusterIdentity) string {
+	pm.rdvMu.RLock()
+	rdv := pm.rdv
+	pm.rdvMu.RUnlock()
+
+	return rdv.GetByClusterIdentity(identity)
 }
